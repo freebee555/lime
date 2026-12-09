@@ -6,6 +6,7 @@ import type { ZiIndL } from "../key_map/zi_ind.ts";
 export type AlgorithmDeps = {
 	session: LlmSession;
 	index: TokenIndex;
+	isStale?: () => boolean;
 };
 
 export interface CandidateAlgorithm {

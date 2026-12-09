@@ -1,4 +1,5 @@
 import {
+	createBalancedDictLlm,
 	createOptimizedDictLlm,
 	createQualityDictLlm,
 	DictLlm,
@@ -11,6 +12,7 @@ export type { AlgorithmDeps, AlgorithmFactory, CandidateAlgorithm } from "./type
 export const algorithmFactories = {
 	"lime-v1": (): CandidateAlgorithm => new LimeV1(),
 	"dict-llm-v1": (): CandidateAlgorithm => new DictLlm(),
+	"dict-llm-v1-balanced": (): CandidateAlgorithm => createBalancedDictLlm(),
 	"dict-llm-v1-quality": (): CandidateAlgorithm => createQualityDictLlm(),
 	"dict-llm-v1-quality-opt": (): CandidateAlgorithm =>
 		createOptimizedDictLlm(),

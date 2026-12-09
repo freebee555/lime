@@ -7,14 +7,22 @@ export class lime {
 			alert("请在 URL 中通过参数 passwd 指定访问密码，例如 ?passwd=你的密码");
 		}
 	}
+	getSessionId(): string {
+		return new URLSearchParams(location.search).get("session") || "default";
+	}
 	private getPassword(): string {
 		return new URLSearchParams(location.search).get("passwd") || "";
 	}
 	private getHeader() {
-		return new Headers({
+		const headers = new Headers({
 			"Content-Type": "application/json",
 			Authorization: `Bearer ${this.getPassword()}`,
 		});
+		const sessionId = new URLSearchParams(location.search).get("session");
+		if (sessionId) {
+			headers.set("X-Lime-Session-Id", sessionId);
+		}
+		return headers;
 	}
 	private getServerUrl(): string {
 		const baseUrl = new URL(
@@ -61,5 +69,39 @@ export class lime {
 			headers: this.getHeader(),
 			body: text,
 		});
+	}
+	async resetContext() {
+		const data = await fetch(`${this.getServerUrl()}/reset`, {
+			method: "POST",
+			headers: this.getHeader(),
+		});
+		return (await data.json()) as { message: string; sessionId: string };
+	}
+	async addUserWord(word: string) {
+		const data = await fetch(`${this.getServerUrl()}/userword`, {
+			method: "POST",
+			headers: this.getHeader(),
+			body: JSON.stringify({ word }),
+		});
+		return (await data.json()) as {
+			added: boolean;
+			word: string;
+			sessionId: string;
+		};
+	}
+	async sessions() {
+		const data = await fetch(`${this.getServerUrl()}/sessions`, {
+			method: "GET",
+			headers: this.getHeader(),
+		});
+		return (await data.json()) as {
+			sessions: Array<{
+				id: string;
+				ziCount: number;
+				contextLength: number;
+				userWordsCount: number;
+				lastUsedAt: number;
+			}>;
+		};
 	}
 }

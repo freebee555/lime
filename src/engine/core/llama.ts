@@ -1,42 +1,71 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getLlama, type LlamaContext, type LlamaModel } from "node-llama-cpp";
+import {
+	getLlama,
+	type LlamaContext,
+	type LlamaModel,
+	type LlamaOptions,
+} from "node-llama-cpp";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export type LoadModelOptions = {
 	modelPath?: string;
 	contextSize?: number;
+	sequences?: number;
+	gpu?: LlamaOptions["gpu"];
 };
 
 export type LoadedModel = {
 	model: LlamaModel;
 	context: LlamaContext;
+	modelPath: string;
 };
 
-export async function loadModel(op?: LoadModelOptions): Promise<LoadedModel> {
-	const modelPath =
-		op?.modelPath ??
-		path.join(
-			__dirname,
-			"../../../../Qwen3-0.6B-GGUF/Qwen3-0.6B-IQ4_XS.gguf",
-		);
+export const DEFAULT_MODEL_PATH = path.join(
+	__dirname,
+	"../../../../Qwen3-4B-Base-GGUF/Qwen3-4B-Base.Q8_0.gguf",
+);
+
+export function resolveModelPath(modelPath?: string): string {
+	return modelPath ?? DEFAULT_MODEL_PATH;
+}
+
+export async function createContextForModel(
+	model: LlamaModel,
+	op?: { contextSize?: number; sequences?: number },
+): Promise<LlamaContext> {
+	return await model.createContext({
+		contextSize: { max: op?.contextSize ?? 4096 },
+		sequences: op?.sequences ?? 1,
+	});
+}
+
+export async function loadLlamaModel(op?: {
+	modelPath?: string;
+	gpu?: LlamaOptions["gpu"];
+}): Promise<{ model: LlamaModel; modelPath: string }> {
+	const modelPath = resolveModelPath(op?.modelPath);
 
 	const llama = await getLlama({
-		gpu: false,
+		gpu: op?.gpu ?? (process.platform === "darwin" ? "metal" : "auto"),
 	});
 
-	console.log("加载模型", modelPath);
+	console.log("加载模型", modelPath, "GPU:", llama.gpu || "cpu");
 
 	const model = await llama.loadModel({
 		modelPath: modelPath,
 	});
-	const context = await model.createContext({
-		contextSize: { max: op?.contextSize ?? 4096 },
-	});
+
+	return { model, modelPath };
+}
+
+export async function loadModel(op?: LoadModelOptions): Promise<LoadedModel> {
+	const { model, modelPath } = await loadLlamaModel(op);
+	const context = await createContextForModel(model, op);
 	console.log("加载完成");
 
-	return { model, context };
+	return { model, context, modelPath };
 }
 
 export class Lock {

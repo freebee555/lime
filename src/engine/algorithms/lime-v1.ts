@@ -33,19 +33,22 @@ export class LimeV1 implements CandidateAlgorithm {
 
 	async candidates(
 		pinyin_input: ZiIndL,
-		{ session, index }: AlgorithmDeps,
+		{ session, index, isStale }: AlgorithmDeps,
 	): Promise<Result> {
 		if (pinyin_input.length === 0 || pinyin_input[0].length === 0) {
 			return { candidates: [] };
 		}
 
-		if (!session.lastResult) {
+		if (!session.lastResult || isStale?.()) {
 			return { candidates: [] };
 		}
 
 		const c: Candidate[] = [];
 
 		await session.awaitReady();
+		if (isStale?.()) {
+			return { candidates: [] };
+		}
 		await session.fastTryOmitContext(pinyin_input.length);
 
 		const filterByPinyin = (
@@ -239,6 +242,7 @@ export class LimeV1 implements CandidateAlgorithm {
 			await session.fastTryOmitContext(l);
 
 			for (let _i = 0; _i < Math.min(l, 4); _i++) {
+				if (isStale?.()) break;
 				const next = this.longSentenceCache.at(-1)?.nextResult;
 				if (!next) {
 					console.log("no next");

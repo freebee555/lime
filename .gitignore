@@ -7,3 +7,7 @@ dist/
 bench/results/
 assets/pinyin/words.dict.yaml
 bench/dicts/
+.cache/
+.data/
+logs/
+windows11_deploy_guide*.md

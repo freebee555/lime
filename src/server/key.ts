@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile } from "node:fs/promises";
+import { appendFile, mkdir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -6,6 +6,18 @@ import { isMain } from "../shared/is-main.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const KEY_FILE = path.join(__dirname, "../../key.txt");
+
+type CachedKeyFile = {
+	mtimeMs: number;
+	size: number;
+	hashes: Set<string>;
+};
+
+const keyCache = new Map<string, CachedKeyFile>();
+
+export function invalidateKeyCache(keyPath: string = KEY_FILE) {
+	keyCache.delete(path.resolve(keyPath));
+}
 
 /**
  * 生成随机 key（URL-safe）并返回字符串。
@@ -63,6 +75,44 @@ async function saveHash(
 
 	await mkdir(path.dirname(keyPath), { recursive: true });
 	await appendFile(keyPath, `${hashHex}\n`);
+	invalidateKeyCache(keyPath);
+}
+
+async function loadKeyHashes(keyPath: string): Promise<Set<string>> {
+	const resolved = path.resolve(keyPath);
+	let fileStat;
+	try {
+		fileStat = await stat(resolved);
+	} catch (error) {
+		if (isNotFound(error)) {
+			keyCache.delete(resolved);
+			return new Set();
+		}
+		throw error;
+	}
+
+	const cached = keyCache.get(resolved);
+	if (
+		cached &&
+		cached.mtimeMs === fileStat.mtimeMs &&
+		cached.size === fileStat.size
+	) {
+		return cached.hashes;
+	}
+
+	const content = await readFile(resolved, "utf8");
+	const hashes = new Set(
+		content
+			.split("\n")
+			.map((line) => line.trim())
+			.filter(Boolean),
+	);
+	keyCache.set(resolved, {
+		mtimeMs: fileStat.mtimeMs,
+		size: fileStat.size,
+		hashes,
+	});
+	return hashes;
 }
 
 /**
@@ -73,17 +123,11 @@ export async function verifyKey(
 	keyPath: string = KEY_FILE,
 ): Promise<boolean> {
 	try {
-		const hashHex = await hashKey(key);
-
-		try {
-			const content = await readFile(keyPath, "utf8");
-			return content.split("\n").some((line) => line.trim() === hashHex);
-		} catch (error) {
-			if (isNotFound(error)) {
-				return false;
-			}
-			throw error;
-		}
+		const [hashHex, hashes] = await Promise.all([
+			hashKey(key),
+			loadKeyHashes(keyPath),
+		]);
+		return hashes.has(hashHex);
 	} catch (error) {
 		console.error("验证 key 失败:", error);
 		return false;

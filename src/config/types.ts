@@ -5,4 +5,8 @@ export type Config = {
 	runner: IMERunner;
 	key2ZiInd: (key: string) => ZiIndL;
 	userWordsPath: string;
+	createSession?: (sessionId: string) => Promise<IMERunner>;
+	sessionDataDir?: string;
+	maxSessions?: number;
+	persistSessions?: boolean;
 };

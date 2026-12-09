@@ -179,9 +179,12 @@ export class DictLlm implements CandidateAlgorithm {
 
 	async candidates(
 		input: ZiIndL,
-		{ session }: AlgorithmDeps,
+		{ session, isStale }: AlgorithmDeps,
 	): Promise<Result> {
 		if (input.length === 0 || input[0].length === 0) {
+			return { candidates: [] };
+		}
+		if (isStale?.()) {
 			return { candidates: [] };
 		}
 
@@ -220,7 +223,10 @@ export class DictLlm implements CandidateAlgorithm {
 			return { candidates: [] };
 		}
 
-		const candidates = await this.evaluate(drafts, workInput, session);
+		const candidates = await this.evaluate(drafts, workInput, session, isStale);
+		if (isStale?.()) {
+			return { candidates: [] };
+		}
 		return {
 			candidates: this.extendRemain(candidates, extraInput).slice(
 				0,
@@ -527,6 +533,7 @@ export class DictLlm implements CandidateAlgorithm {
 		scored: ScoredDraft[],
 		baseProbs: Map<ExToken, number>,
 		session: LlmSession,
+		isStale?: () => boolean,
 	) {
 		const scores = new Map<ScoredDraft, number>();
 		const uncached: ScoredDraft[] = [];
@@ -539,7 +546,7 @@ export class DictLlm implements CandidateAlgorithm {
 				scores.set(item, cached);
 			}
 		}
-		if (uncached.length === 0) return scores;
+		if (uncached.length === 0 || isStale?.()) return scores;
 
 		const root: TokenTrieNode = {
 			children: new Map(),
@@ -574,8 +581,10 @@ export class DictLlm implements CandidateAlgorithm {
 			node: TokenTrieNode,
 			probabilities: Map<ExToken, number>,
 			logprob: number,
-			depth: number,
+			prefixTokens: Token[],
 		) => {
+			if (isStale?.()) return;
+
 			const entries = Array.from(node.children, ([token, child]) => ({
 				token,
 				child,
@@ -591,6 +600,12 @@ export class DictLlm implements CandidateAlgorithm {
 					? Math.min(this.options.beamWidth, entries.length)
 					: entries.length;
 
+			const pending: Array<{
+				token: Token;
+				child: TokenTrieNode;
+				childLogprob: number;
+			}> = [];
+
 			for (const [index, entry] of entries.entries()) {
 				const childLogprob =
 					logprob + Math.log(entry.probability + 1e-12);
@@ -600,9 +615,40 @@ export class DictLlm implements CandidateAlgorithm {
 
 				if (index >= expandCount) continue;
 				if (entry.child.children.size === 0) continue;
-				if (limited && evalTokens >= this.options.maxEvalTokens) continue;
+				if (limited && evalTokens + pending.length >= this.options.maxEvalTokens) {
+					continue;
+				}
+				pending.push({
+					token: entry.token,
+					child: entry.child,
+					childLogprob,
+				});
+			}
 
-				const restoreLength = base + depth;
+			if (pending.length === 0 || isStale?.()) return;
+
+			if (session.parallelCount > 1 && pending.length > 1) {
+				evalTokens += pending.length;
+				const childProbabilitiesList = await session.evaluateBranchesBatch(
+					prefixTokens,
+					pending.map((item) => item.token),
+					{ topK: this.options.topK },
+				);
+				for (const [idx, item] of pending.entries()) {
+					if (isStale?.()) return;
+					await visit(
+						item.child,
+						childProbabilitiesList[idx] ?? new Map(),
+						item.childLogprob,
+						[...prefixTokens, item.token],
+					);
+				}
+				return;
+			}
+
+			for (const item of pending) {
+				if (isStale?.()) return;
+				const restoreLength = base + prefixTokens.length;
 				if (session.contextTokens.length > restoreLength) {
 					await session.sequence.eraseContextTokenRanges([
 						{
@@ -611,17 +657,22 @@ export class DictLlm implements CandidateAlgorithm {
 						},
 					]);
 				}
+				const existingPrefixLen = Math.max(
+					0,
+					session.contextTokens.length - base,
+				);
+				const tokensToEval = [
+					...prefixTokens.slice(existingPrefixLen),
+					item.token,
+				];
 				evalTokens++;
-				const childProbabilities = await session.evaluateNext(
-					[entry.token],
-					{ topK: this.options.topK },
-				);
-				await visit(
-					entry.child,
-					childProbabilities,
-					childLogprob,
-					depth + 1,
-				);
+				const childProbabilities = await session.evaluateNext(tokensToEval, {
+					topK: this.options.topK,
+				});
+				await visit(item.child, childProbabilities, item.childLogprob, [
+					...prefixTokens,
+					item.token,
+				]);
 				if (session.contextTokens.length > restoreLength) {
 					await session.sequence.eraseContextTokenRanges([
 						{
@@ -634,7 +685,7 @@ export class DictLlm implements CandidateAlgorithm {
 		};
 
 		try {
-			await visit(root, baseProbs, 0, 0);
+			await visit(root, baseProbs, 0, []);
 		} finally {
 			if (session.contextTokens.length > base) {
 				await session.sequence.eraseContextTokenRanges([
@@ -645,6 +696,8 @@ export class DictLlm implements CandidateAlgorithm {
 				]);
 			}
 		}
+
+		if (isStale?.()) return scores;
 
 		if (
 			this.scoreCache.size + scores.size >
@@ -664,12 +717,15 @@ export class DictLlm implements CandidateAlgorithm {
 		drafts: Draft[],
 		input: ZiIndL,
 		session: LlmSession,
+		isStale?: () => boolean,
 	): Promise<Candidate[]> {
-		if (!session.lastResult) return [];
+		if (!session.lastResult || isStale?.()) return [];
 
 		await session.awaitReady();
+		if (isStale?.()) return [];
 
 		return await session.exclusive(async () => {
+			if (isStale?.()) return [];
 			const base = session.committedLength;
 			if (session.contextTokens.length > base) {
 				await session.sequence.eraseContextTokenRanges([
@@ -687,6 +743,7 @@ export class DictLlm implements CandidateAlgorithm {
 					? session.lastResult
 					: await session.recomputeNextProbabilities(this.options.topK));
 			this.baseProbsCache = baseProbs;
+			if (isStale?.()) return [];
 			const allScored: ScoredDraft[] = drafts.map((draft) => {
 				const tokens = this.tokensOf(draft.word, session);
 				return {
@@ -708,7 +765,13 @@ export class DictLlm implements CandidateAlgorithm {
 				seen.add(item);
 				scored.push(item);
 			}
-			const scores = await this.scoreDrafts(scored, baseProbs, session);
+			const scores = await this.scoreDrafts(
+				scored,
+				baseProbs,
+				session,
+				isStale,
+			);
+			if (isStale?.()) return [];
 
 			const results: EvaluatedCandidate[] = [];
 			try {
@@ -853,6 +916,25 @@ export function createOptimizedDictLlm(options: DictLlmOptions = {}) {
 		maxSafetyCandidates: 32,
 		maxEvalTokens: 48,
 		beamWidth: 8,
+		...options,
+	});
+}
+
+/** 均衡预设：在低延迟前提下启用轻量 LLM 深度重排，适合本地 GPU 实时打字。 */
+export function createBalancedDictLlm(options: DictLlmOptions = {}) {
+	return new DictLlm({
+		id: "dict-llm-v1-balanced",
+		label: "词库 + LLM 评估（均衡）",
+		maxEvalTokens: 16,
+		maxEvaluate: 6,
+		maxSafetyCandidates: 32,
+		beamWidth: 4,
+		topK: 200,
+		maxInputSyllables: 7,
+		useCommitDistribution: true,
+		useDeterministicPath: true,
+		deterministicMaxSyllables: 5,
+		maxWords: 4,
 		...options,
 	});
 }

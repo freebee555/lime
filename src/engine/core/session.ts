@@ -15,7 +15,33 @@ export type LlmSessionOptions = {
 	tokenIndex: TokenIndex;
 	omitContext?: boolean;
 	preContext?: string;
+	commitTopK?: number;
+	parallelSequences?: number;
+	ownsContext?: boolean;
 };
+
+function buildGenerateNext(topK?: number) {
+	if (topK === undefined) {
+		return {
+			probabilities: true,
+		};
+	}
+	if (Number.isFinite(topK)) {
+		return {
+			probabilities: true,
+			options: {
+				temperature: 1,
+				topK,
+			},
+		};
+	}
+	return {
+		probabilities: true,
+		options: {
+			topK: Infinity,
+		},
+	};
+}
 
 /**
  * 一个算法实例独占的模型会话：上下文、评估、裁剪和最近一次概率。
@@ -25,7 +51,10 @@ export class LlmSession {
 	readonly model: LlamaModel;
 	readonly context: LlamaContext;
 	readonly sequence: LlamaContextSequence;
+	private readonly workerSequences: LlamaContextSequence[] = [];
 	private readonly tokenIndex: TokenIndex;
+	private readonly ownsContext: boolean;
+	private readonly commitTopK?: number;
 
 	last_context_data = { context: "" };
 	private last_result: Map<ExToken, number> | undefined;
@@ -48,11 +77,23 @@ export class LlmSession {
 		tokenIndex,
 		omitContext,
 		preContext,
+		commitTopK,
+		parallelSequences = 1,
+		ownsContext = false,
 	}: LlmSessionOptions) {
 		this.model = model;
 		this.context = context;
 		this.sequence = context.getSequence();
+		const targetWorkers = Math.max(0, parallelSequences - 1);
+		while (
+			this.workerSequences.length < targetWorkers &&
+			context.sequencesLeft > 0
+		) {
+			this.workerSequences.push(context.getSequence());
+		}
 		this.tokenIndex = tokenIndex;
+		this.commitTopK = commitTopK;
+		this.ownsContext = ownsContext;
 
 		this.max_count = context.contextSize - 64;
 		this.smallerMaxCount =
@@ -65,12 +106,65 @@ export class LlmSession {
 		this.pre_context = preContext ?? "下面的内容主题多样";
 
 		this.omitContext = new deBounce(1000 * 10, async () => {
-			await this.modelEvalLock.acquire();
 			const { release } = await this.modelEvalLock.lock();
-			await this.tryOmitContext();
-			release();
+			try {
+				await this.tryOmitContext();
+			} catch (error) {
+				console.error("优化上下文失败:", error);
+			} finally {
+				release();
+			}
 		});
 		if (!omitContext) this.omitContext.cancel();
+	}
+
+	private get allSequences(): LlamaContextSequence[] {
+		return [this.sequence, ...this.workerSequences];
+	}
+
+	get parallelCount(): number {
+		return 1 + this.workerSequences.length;
+	}
+
+	private maskUserTokens(probs: Map<ExToken, number> | undefined) {
+		if (!probs) return;
+		for (const i of this.tokenIndex.userTokenIds) {
+			probs.set(i, 0);
+		}
+	}
+
+	private async eraseSequencesFrom(
+		sequences: LlamaContextSequence[],
+		start: number,
+	) {
+		const tasks: Promise<void>[] = [];
+		for (const seq of sequences) {
+			if (seq.contextTokens.length > start) {
+				tasks.push(
+					seq.eraseContextTokenRanges([
+						{
+							start,
+							end: seq.contextTokens.length,
+						},
+					]),
+				);
+			}
+		}
+		if (tasks.length > 0) {
+			await Promise.all(tasks);
+		}
+	}
+
+	private async syncWorkerSequencesFromTokens(tokens: Token[]) {
+		if (this.workerSequences.length === 0) return;
+		await Promise.all(
+			this.workerSequences.map(async (seq) => {
+				await seq.clearHistory();
+				if (tokens.length > 0) {
+					await seq.evaluateWithoutGeneratingNewTokens(tokens);
+				}
+			}),
+		);
 	}
 
 	get lastResult(): Map<ExToken, number> | undefined {
@@ -123,21 +217,21 @@ export class LlmSession {
 			.slice(-Math.max(this.smallerMaxCount - this.rm_count, 1));
 
 		await this.sequence.clearHistory();
-		await this.sequence.controlledEvaluate([
-			...newTokens.slice(0, -1),
-			[
-				// biome-ignore lint/style/noNonNullAssertion: none
-				newTokens.at(-1)!,
-				{
-					generateNext: {
-						probabilities: true,
-						options: {
-							topK: Infinity,
-						},
+		const [res] = await Promise.all([
+			this.sequence.controlledEvaluate([
+				...newTokens.slice(0, -1),
+				[
+					// biome-ignore lint/style/noNonNullAssertion: none
+					newTokens.at(-1)!,
+					{
+						generateNext: buildGenerateNext(this.commitTopK ?? Infinity),
 					},
-				},
-			],
+				],
+			]),
+			this.syncWorkerSequencesFromTokens(newTokens),
 		]);
+		this.last_result = res.at(-1)?.next.probabilities;
+		this.maskUserTokens(this.last_result);
 		this.lastCommitOffset = this.sequence.contextTokens.length;
 		this.contextVersion++;
 		console.log(
@@ -152,12 +246,7 @@ export class LlmSession {
 		if (this.sequence.contextTokens.length <= maxCount) {
 			return;
 		}
-		await this.sequence.eraseContextTokenRanges([
-			{
-				start: maxCount,
-				end: this.sequence.contextTokens.length,
-			},
-		]);
+		await this.eraseSequencesFrom(this.allSequences, maxCount);
 		this.lastCommitOffset = this.sequence.contextTokens.length;
 		this.contextVersion++;
 	}
@@ -193,33 +282,37 @@ export class LlmSession {
 		const { release } = await this.modelEvalLock.lock();
 		// 强制commit耗时的部分为异步执行，避免请求阻塞
 		(async () => {
-			await this.fastTryOmitContext(pre.length + 1);
-			// todo 根据缓存判断，比如长句实际上已经近似提交了
-			await this.sequence.eraseContextTokenRanges([
-				{
-					start: this.lastCommitOffset,
-					end: this.sequence.contextTokens.length,
-				},
-			]);
-			const res = await this.sequence.controlledEvaluate([
-				...pre,
-				[
-					last,
-					{
-						generateNext: {
-							probabilities: true,
-						},
-					},
-				],
-			]);
-			this.last_result = res.at(-1)?.next.probabilities;
-			// 临时
-			for (const i of this.tokenIndex.userTokenIds) {
-				this.last_result?.set(i, 0);
+			try {
+				await this.fastTryOmitContext(pre.length + 1);
+				// todo 根据缓存判断，比如长句实际上已经近似提交了
+				await this.eraseSequencesFrom(this.allSequences, this.lastCommitOffset);
+				const [res] = await Promise.all([
+					this.sequence.controlledEvaluate([
+						...pre,
+						[
+							last,
+							{
+								generateNext: buildGenerateNext(this.commitTopK),
+							},
+						],
+					]),
+					this.workerSequences.length > 0
+						? Promise.all(
+								this.workerSequences.map((seq) =>
+									seq.evaluateWithoutGeneratingNewTokens(to_run),
+								),
+							)
+						: Promise.resolve(),
+				]);
+				this.last_result = res.at(-1)?.next.probabilities;
+				this.maskUserTokens(this.last_result);
+				this.lastCommitOffset = this.sequence.contextTokens.length;
+				this.contextVersion++;
+			} catch (error) {
+				console.error("commit 评估失败:", error);
+			} finally {
+				release();
 			}
-			this.lastCommitOffset = this.sequence.contextTokens.length;
-			this.contextVersion++;
-			release();
 		})();
 
 		this.omitContext.reset();
@@ -228,10 +321,54 @@ export class LlmSession {
 	};
 
 	reset_context = async () => {
-		await this.modelEvalLock.acquire();
-		this.last_context_data.context = "";
-		await this.sequence.clearHistory();
-		await this.init_ctx();
+		const { release } = await this.modelEvalLock.lock();
+		try {
+			this.last_context_data.context = "";
+			await Promise.all(this.allSequences.map((seq) => seq.clearHistory()));
+			await this.init_ctx();
+		} finally {
+			release();
+		}
+	};
+
+	restoreContextText = async (text: string) => {
+		const trimmed = text.trim();
+		if (!trimmed) {
+			await this.reset_context();
+			return;
+		}
+		const { release } = await this.modelEvalLock.lock();
+		try {
+			this.last_context_data.context = "";
+			await Promise.all(this.allSequences.map((seq) => seq.clearHistory()));
+			const maxTokens = Math.min(1024, Math.max(this.smallerMaxCount, 1));
+			const tokens = this.model
+				.tokenizer(`${this.pre_context}${trimmed}`)
+				.slice(-maxTokens);
+			const last = tokens.at(-1);
+			if (last === undefined) {
+				await this.init_ctx();
+				return;
+			}
+			const [res] = await Promise.all([
+				this.sequence.controlledEvaluate([
+					...tokens.slice(0, -1),
+					[
+						last,
+						{
+							generateNext: buildGenerateNext(this.commitTopK ?? Infinity),
+						},
+					],
+				]),
+				this.syncWorkerSequencesFromTokens(tokens),
+			]);
+			this.last_result = res.at(-1)?.next.probabilities;
+			this.maskUserTokens(this.last_result);
+			this.lastCommitOffset = this.sequence.contextTokens.length;
+			this.contextVersion++;
+		} finally {
+			release();
+		}
 	};
 
 	getEvalResult = async () => {
@@ -252,7 +389,7 @@ export class LlmSession {
 
 	/**
 	 * 重新计算“已提交上下文之后”的下一步概率。
-	 * 通过临时移除最后一个 token 再带着 generateNext 评估它，拿到不带 topK 截断的分布。
+	 * 通过临时移除最后一个 token 再带着 generateNext 评估它，拿到对应分布。
 	 * 调用前应先把上下文裁剪到 committedLength。
 	 */
 	async recomputeNextProbabilities(
@@ -272,19 +409,12 @@ export class LlmSession {
 			[
 				last,
 				{
-					generateNext: {
-						probabilities: true,
-						options: {
-							topK,
-						},
-					},
+					generateNext: buildGenerateNext(topK),
 				},
 			],
 		]);
 		const r = res[0]?.next.probabilities || new Map<ExToken, number>();
-		for (const i of this.tokenIndex.userTokenIds) {
-			r.set(i, 0);
-		}
+		this.maskUserTokens(r);
 		return r;
 	}
 
@@ -308,17 +438,13 @@ export class LlmSession {
 		let logprob = Math.log((baseProbs.get(tokens[0]) ?? 0) + 1e-12);
 		if (tokens.length === 1) return logprob;
 
+		const generateNext = buildGenerateNext(topK);
 		const input: ControlledEvaluateInputItem[] = tokens
 			.slice(0, -1)
 			.map((token) => [
 				token,
 				{
-					generateNext: {
-						probabilities: true,
-						options: {
-							topK,
-						},
-					},
+					generateNext,
 				},
 			]);
 		const outputs = await this.sequence.controlledEvaluate(input);
@@ -347,27 +473,59 @@ export class LlmSession {
 			...tks.slice(0, -1),
 			[
 				last,
-				op?.topK === undefined
-					? {
-							generateNext: {
-								probabilities: true,
-							},
-						}
-					: {
-							generateNext: {
-								probabilities: true,
-								options: {
-									topK: op.topK,
-								},
-							},
-						},
+				{
+					generateNext: buildGenerateNext(op?.topK),
+				},
 			],
 		]);
 		const r = res.at(-1)?.next.probabilities || new Map<ExToken, number>();
-		for (const i of this.tokenIndex.userTokenIds) {
-			r.set(i, 0);
-		}
+		this.maskUserTokens(r);
 		return r;
+	}
+
+	/**
+	 * 使用多序列批量并行评估同一个前缀下的多个候选分支 token。
+	 * 调用结束后所有序列均还原到 `committedLength`。
+	 */
+	async evaluateBranchesBatch(
+		prefixTokens: Token[],
+		branchTokens: Token[],
+		op?: { topK?: number },
+	): Promise<Array<Map<ExToken, number>>> {
+		if (branchTokens.length === 0) return [];
+		const generateNext = buildGenerateNext(op?.topK);
+		const results: Array<Map<ExToken, number>> = [];
+		const batchSize = Math.min(this.parallelCount, branchTokens.length);
+
+		try {
+			for (let offset = 0; offset < branchTokens.length; offset += batchSize) {
+				const chunk = branchTokens.slice(offset, offset + batchSize);
+				const seqs = chunk.map((_, idx) => this.allSequences[idx]);
+				await this.eraseSequencesFrom(seqs, this.lastCommitOffset);
+				const chunkResults = await Promise.all(
+					chunk.map(async (branchToken, idx) => {
+						const seq = seqs[idx];
+						const res = await seq.controlledEvaluate([
+							...prefixTokens,
+							[
+								branchToken,
+								{
+									generateNext,
+								},
+							],
+						]);
+						const probs =
+							res.at(-1)?.next.probabilities || new Map<ExToken, number>();
+						this.maskUserTokens(probs);
+						return probs;
+					}),
+				);
+				results.push(...chunkResults);
+			}
+			return results;
+		} finally {
+			await this.eraseSequencesFrom(this.allSequences, this.lastCommitOffset);
+		}
 	}
 
 	init_ctx = async () => {
@@ -377,26 +535,37 @@ export class LlmSession {
 		if (last === undefined) {
 			throw "初始token不够";
 		}
-		const x = await this.sequence.controlledEvaluate([
-			...pre,
-			[
-				last,
-				{
-					generateNext: {
-						probabilities: true,
-						options: {
-							topK: Infinity,
-						},
+		const [x] = await Promise.all([
+			this.sequence.controlledEvaluate([
+				...pre,
+				[
+					last,
+					{
+						generateNext: buildGenerateNext(this.commitTopK ?? Infinity),
 					},
-				},
-			],
+				],
+			]),
+			this.syncWorkerSequencesFromTokens(tokens),
 		]);
 		this.last_result = x.at(-1)?.next.probabilities;
+		this.maskUserTokens(this.last_result);
 		this.lastCommitOffset = this.sequence.contextTokens.length;
 		this.contextVersion++;
 	};
 
 	resetIdleOmit() {
 		this.omitContext.reset();
+	}
+
+	async dispose() {
+		this.omitContext.cancel();
+		for (const seq of this.allSequences) {
+			if (!seq.disposed) {
+				seq.dispose();
+			}
+		}
+		if (this.ownsContext && !this.context.disposed) {
+			await this.context.dispose();
+		}
 	}
 }

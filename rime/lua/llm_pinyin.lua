@@ -2,12 +2,18 @@ local json = require("json")
 local fetch_text = require("fetch_text")
 
 local key = "你的密钥"
-local enable_hiae = true
+-- 可信局域网或 Tailscale/WireGuard 隧道内建议关闭 HiAE，避免每键冷启动 2 次 Node.js 进程
+-- 若处于不可信网络，请改为 true 并填写下方 hiae_payload 路径
+local enable_hiae = false
 -- 改为 lime 项目中 dist/hiae_payload.mjs 的绝对路径，例如：/home/me/lime/dist/hiae_payload.mjs
 -- 需要先运行 pnpm build:hiae
 local hiae_payload = "/path/to/lime/dist/hiae_payload.mjs"
 
+-- 远程调用时改为服务端主机局域网 IP 或 Tailscale IP，例如 http://192.168.1.10:5000 或 http://100.x.y.z:5000
 local base_url = "http://127.0.0.1:5000"
+local session_id = "default"
+local connect_timeout = 0.5
+local request_timeout = 1.5
 
 local translator = {}
 
@@ -33,7 +39,8 @@ end
 local function request(path, body)
   local source = json.encode(body)
   local headers = {
-    ["content-Type"] = "application/json"
+    ["content-Type"] = "application/json",
+    ["X-Lime-Session-Id"] = session_id
   }
 
   if enable_hiae then
@@ -50,7 +57,9 @@ local function request(path, body)
   local code, reply = fetch_text(base_url .. path, {
     headers = headers,
     method = "POST",
-    source = source
+    source = source,
+    connect_timeout = connect_timeout,
+    timeout = request_timeout
   })
 
   if enable_hiae and reply then
@@ -103,8 +112,11 @@ function translator.func(input, seg, env)
   local code, reply = request("/candidates", {
     keys = qp
   })
-  local _, j = pcall(json.decode, reply)
-  if code == 200 and _ then
+  if code ~= 200 or not reply then
+    return
+  end
+  local ok, j = pcall(json.decode, reply)
+  if ok and type(j) == "table" and type(j.candidates) == "table" then
     for i, v in ipairs(j.candidates) do
       local word = string.gsub(v['word'], "'", " ")
       local c = Candidate("normal", seg.start, seg.start + v['consumedkeys'], word, "")

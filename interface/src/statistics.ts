@@ -7,6 +7,7 @@ const limeInstance = new lime();
 nav.addInto();
 
 ele("h1").add("LIME 输入统计").addInto();
+p(`当前会话：${limeInstance.getSessionId()}`).addInto();
 
 button("刷新统计")
 	.on("click", async () => {

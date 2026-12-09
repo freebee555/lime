@@ -11,10 +11,17 @@ import {
 	createAlgorithm,
 } from "./algorithms/index.ts";
 import type { ZiIndL } from "./key_map/zi_ind.ts";
-import { loadModel, type LoadModelOptions } from "./core/llama.ts";
+import {
+	createContextForModel,
+	loadLlamaModel,
+	loadModel,
+	type LoadModelOptions,
+	resolveModelPath,
+} from "./core/llama.ts";
 import { LlmSession } from "./core/session.ts";
 import {
-	type TokenIndexBase,
+	loadOrBuildTokenIndexBase,
+	TokenIndexBase,
 	TokenIndex,
 	type ZiIndDefinition,
 } from "./core/token_index.ts";
@@ -22,7 +29,11 @@ import {
 export type { Candidate, Result };
 export type UserData = ApiUserData<Token>;
 export type { LoadModelOptions, LoadedModel } from "./core/llama.ts";
-export { loadModel } from "./core/llama.ts";
+export {
+	createContextForModel,
+	loadLlamaModel,
+	loadModel,
+} from "./core/llama.ts";
 export { Lock, deBounce } from "./core/llama.ts";
 export type {
 	AlgorithmFactory,
@@ -30,18 +41,27 @@ export type {
 	CandidateAlgorithm,
 } from "./algorithms/index.ts";
 export { algorithmFactories, createAlgorithm } from "./algorithms/index.ts";
-export { TokenIndexBase, TokenIndex } from "./core/token_index.ts";
+export {
+	loadOrBuildTokenIndexBase,
+	TokenIndexBase,
+	TokenIndex,
+} from "./core/token_index.ts";
 
 export type AfterReSortFunc = (candidates: Candidate[]) => Candidate[];
 
 export interface IMERunner {
-	single_ci(input: ZiIndL): Promise<Result>;
+	single_ci(
+		input: ZiIndL,
+		options?: { isStale?: () => boolean },
+	): Promise<Result>;
 	commit(
 		text: string,
 		update?: boolean,
 		newT?: boolean,
 	): Promise<string | undefined>;
 	reset_context(): Promise<void>;
+	restoreContextText?(text: string): Promise<void>;
+	dispose?(): Promise<void>;
 	getEvalResult(): Promise<Map<number, number> | undefined>;
 	getUserData(): UserData;
 	loadUserData(data: UserData): void;
@@ -57,11 +77,24 @@ export type InitLIMEOptions = LoadModelOptions & {
 	preContext?: string;
 	/** 已构建的基础索引，多个算法可共享。 */
 	tokenIndex?: TokenIndexBase;
+	commitTopK?: number;
+	parallelSequences?: number;
+	cacheDir?: string;
+	useTokenIndexCache?: boolean;
 };
 
-export type IMEOptions = Omit<InitLIMEOptions, "modelPath" | "contextSize"> & {
+export type IMEOptions = Omit<
+	InitLIMEOptions,
+	| "modelPath"
+	| "contextSize"
+	| "sequences"
+	| "gpu"
+	| "cacheDir"
+	| "useTokenIndexCache"
+> & {
 	model: LlamaModel;
 	context: LlamaContext;
+	ownsContext?: boolean;
 };
 
 /**
@@ -86,6 +119,9 @@ export class IME implements IMERunner {
 		algorithm,
 		preContext,
 		tokenIndex,
+		commitTopK,
+		parallelSequences,
+		ownsContext,
 	}: IMEOptions) {
 		this.model = model;
 		this.context = context;
@@ -96,6 +132,9 @@ export class IME implements IMERunner {
 			tokenIndex: this.index,
 			omitContext,
 			preContext,
+			commitTopK,
+			parallelSequences,
+			ownsContext,
 		});
 		this.algorithm = createAlgorithm(algorithm);
 		this.afterReSort = afterReSort ?? [];
@@ -107,10 +146,14 @@ export class IME implements IMERunner {
 		await this.session.init_ctx();
 	};
 
-	single_ci = async (pinyin_input: ZiIndL): Promise<Result> => {
+	single_ci = async (
+		pinyin_input: ZiIndL,
+		options?: { isStale?: () => boolean },
+	): Promise<Result> => {
 		const result = await this.algorithm.candidates(pinyin_input, {
 			session: this.session,
 			index: this.index,
+			isStale: options?.isStale,
 		});
 		let tc = result.candidates;
 		for (const f of this.afterReSort) {
@@ -128,6 +171,16 @@ export class IME implements IMERunner {
 		this.algorithm.reset?.();
 		this.index.clearUserWords();
 		await this.session.reset_context();
+	};
+
+	restoreContextText = async (text: string) => {
+		this.algorithm.reset?.();
+		await this.session.restoreContextText(text);
+	};
+
+	dispose = async () => {
+		this.algorithm.reset?.();
+		await this.session.dispose();
 	};
 
 	getEvalResult = async () => {
@@ -171,8 +224,40 @@ export class IME implements IMERunner {
 export type LIME = IME;
 export const LIME = IME;
 
+function parseEnvInt(value: string | undefined): number | undefined {
+	if (!value) return undefined;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function resolveRunnerRuntimeOptions(op: InitLIMEOptions) {
+	const parallelSequences =
+		op.parallelSequences ??
+		parseEnvInt(process.env.LIME_PARALLEL_SEQUENCES) ??
+		1;
+	const commitTopK =
+		op.commitTopK ?? parseEnvInt(process.env.LIME_COMMIT_TOPK);
+	const sequences = Math.max(op.sequences ?? 1, parallelSequences);
+	return { parallelSequences, commitTopK, sequences };
+}
+
 export async function initLIME(op: InitLIMEOptions): Promise<IME> {
-	const { model, context } = await loadModel(op);
+	const { parallelSequences, commitTopK, sequences } =
+		resolveRunnerRuntimeOptions(op);
+	const resolvedModelPath = resolveModelPath(op.modelPath);
+	const { model, context } = await loadModel({
+		...op,
+		modelPath: resolvedModelPath,
+		sequences,
+	});
+	const tokenIndex =
+		op.tokenIndex ??
+		(op.useTokenIndexCache !== false
+			? loadOrBuildTokenIndexBase(model, op.ziInd, {
+					modelPath: resolvedModelPath,
+					cacheDir: op.cacheDir,
+				})
+			: undefined);
 	const lime = new IME({
 		model,
 		context,
@@ -181,8 +266,76 @@ export async function initLIME(op: InitLIMEOptions): Promise<IME> {
 		afterReSort: op.afterReSort,
 		algorithm: op.algorithm,
 		preContext: op.preContext,
-		tokenIndex: op.tokenIndex,
+		tokenIndex,
+		commitTopK,
+		parallelSequences,
+		ownsContext: true,
 	});
 	await lime.init_ctx();
 	return lime;
+}
+
+export type SharedEngine = {
+	model: LlamaModel;
+	tokenIndex: TokenIndexBase;
+	createRunner: (overrides?: Partial<InitLIMEOptions>) => Promise<IME>;
+	dispose: () => Promise<void>;
+};
+
+/**
+ * 加载一次模型和拼音索引，按需创建共享同一权重和索引的独立上下文会话。
+ */
+export async function createSharedEngine(
+	op: InitLIMEOptions,
+): Promise<SharedEngine> {
+	const resolvedModelPath = resolveModelPath(op.modelPath);
+	const { model } = await loadLlamaModel({
+		modelPath: resolvedModelPath,
+		gpu: op.gpu,
+	});
+	const tokenIndex =
+		op.tokenIndex ??
+		(op.useTokenIndexCache !== false
+			? loadOrBuildTokenIndexBase(model, op.ziInd, {
+					modelPath: resolvedModelPath,
+					cacheDir: op.cacheDir,
+				})
+			: new TokenIndexBase(model, op.ziInd));
+	console.log("加载完成");
+
+	const createRunner = async (overrides: Partial<InitLIMEOptions> = {}) => {
+		const merged = { ...op, ...overrides };
+		const { parallelSequences, commitTopK, sequences } =
+			resolveRunnerRuntimeOptions(merged);
+		const context = await createContextForModel(model, {
+			contextSize: merged.contextSize,
+			sequences,
+		});
+		const lime = new IME({
+			model,
+			context,
+			ziInd: merged.ziInd,
+			omitContext: merged.omitContext,
+			afterReSort: merged.afterReSort,
+			algorithm: merged.algorithm,
+			preContext: merged.preContext,
+			tokenIndex,
+			commitTopK,
+			parallelSequences,
+			ownsContext: true,
+		});
+		await lime.init_ctx();
+		return lime;
+	};
+
+	return {
+		model,
+		tokenIndex,
+		createRunner,
+		dispose: async () => {
+			if (!model.disposed) {
+				await model.dispose();
+			}
+		},
+	};
 }

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -14,14 +14,12 @@ import {
 	HIAE_ENCRYPTION_VERSION,
 	type SecurePayload,
 } from "../crypto/secure_payload.ts";
-import type { InputLog } from "../shared/api.ts";
 import config from "./config.ts";
 import { verifyKey } from "./key.ts";
+import { SessionManager } from "./session_manager.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const distDir = path.join(__dirname, "../../interface/dist");
-
-const { single_ci, commit, getUserData, addUserWord } = config.runner;
 
 function arrayLimtPush<T>(arr: T[], item: T, maxLen: number) {
 	arr.push(item);
@@ -32,33 +30,18 @@ function arrayLimtPush<T>(arr: T[], item: T, maxLen: number) {
 }
 
 const inputLogMaxLen = 10 ** 5;
-export const inputLog: InputLog = {
-	keyDeltaTimes: [],
-	lastKeyTime: null,
-	ziDeltaTimes: [],
-	lastZiTime: null,
-	ziCount: 0,
-	lastCandidates: {
-		time: 0,
-		candidates: [],
-	},
-	offsetTimes: {},
-	history: "",
-};
+export const sessionManager = new SessionManager({
+	defaultRunner: config.runner,
+	createSession: config.createSession,
+	userWordsPath: config.userWordsPath,
+	sessionDataDir: config.sessionDataDir,
+	maxSessions: config.maxSessions,
+	persistSessions: config.persistSessions,
+});
+export const inputLog = sessionManager.getDefaultInputLog();
 
-try {
-	const words = readFileSync(config.userWordsPath, "utf8")
-		.split("\n")
-		.filter((w) => w.trim());
-	for (const [i, w] of words.entries()) {
-		addUserWord(w);
-		process.stdout.write(
-			`加载用户词 ${(((i + 1) / words.length) * 100).toFixed(2)}%\r`,
-		);
-	}
-	console.log(`\n加载用户词完成，数量 ${words.length}`);
-} catch {
-	//
+function resolveSessionId(c: Context): string | undefined {
+	return c.req.header("X-Lime-Session-Id") ?? c.req.query("session");
 }
 
 const app = new Hono();
@@ -106,31 +89,44 @@ function jsonResponse(c: Context, value: unknown, key?: Uint8Array) {
 api.post("/candidates", async (c) => {
 	const { body, responseKey } = await readRequestJson<{ keys?: string }>(c);
 	const keys = body.keys || "";
+	const entry = await sessionManager.getSession(resolveSessionId(c));
+	const seq = sessionManager.nextCandidateSeq(entry);
+	const isStale = () => sessionManager.isCandidateStale(entry, seq);
 
-	console.log(keys);
+	console.log(`[${entry.id}] ${keys}`);
 	const time = Date.now();
-	if (inputLog.lastKeyTime === null || keys.length === 1) {
-		inputLog.lastKeyTime = time;
-		inputLog.lastZiTime = time;
+	const log = entry.inputLog;
+	if (log.lastKeyTime === null || keys.length === 1) {
+		log.lastKeyTime = time;
+		log.lastZiTime = time;
 	} else {
 		arrayLimtPush(
-			inputLog.keyDeltaTimes,
-			time - inputLog.lastKeyTime,
+			log.keyDeltaTimes,
+			time - log.lastKeyTime,
 			inputLogMaxLen,
 		);
-		inputLog.lastKeyTime = time;
+		log.lastKeyTime = time;
+	}
+
+	if (isStale()) {
+		return jsonResponse(c, { candidates: [] }, responseKey);
 	}
 
 	const pinyinInput = config.key2ZiInd(keys);
-	const result = await single_ci(pinyinInput);
+	const result = await entry.runner.single_ci(pinyinInput, { isStale });
+
+	if (isStale()) {
+		return jsonResponse(c, { candidates: [] }, responseKey);
+	}
 
 	if (result.candidates.length <= 1) {
-		inputLog.lastZiTime = null;
-	} else
-		inputLog.lastCandidates = {
+		log.lastZiTime = null;
+	} else {
+		log.lastCandidates = {
 			time,
-			candidates: result.candidates.map((c) => c.word),
+			candidates: result.candidates.map((item) => item.word),
 		};
+	}
 
 	return jsonResponse(c, result, responseKey);
 });
@@ -150,37 +146,41 @@ api.post("/commit", async (c) => {
 			throw new HTTPException(400, { message: "未提供文本内容" });
 		}
 
-		const newT = await commit(text, shouldUpdate, isNew);
+		const entry = await sessionManager.getSession(resolveSessionId(c));
+		const newT = await entry.runner.commit(text, shouldUpdate, isNew);
+		const log = entry.inputLog;
 
 		if (isNew) {
-			if (inputLog.lastZiTime !== null)
+			if (log.lastZiTime !== null)
 				arrayLimtPush(
-					inputLog.ziDeltaTimes,
-					(Date.now() - inputLog.lastZiTime) / text.length,
+					log.ziDeltaTimes,
+					(Date.now() - log.lastZiTime) / text.length,
 					inputLogMaxLen,
 				);
-			inputLog.lastZiTime = null;
-			inputLog.lastKeyTime = null;
-			inputLog.ziCount += text.length;
-			inputLog.history += text;
+			log.lastZiTime = null;
+			log.lastKeyTime = null;
+			log.ziCount += text.length;
+			log.history += text;
 		}
 		{
-			const offset = inputLog.lastCandidates.candidates.indexOf(newT ?? "");
-			if (offset !== -1 && inputLog.lastCandidates.time !== 0) {
+			const offset = log.lastCandidates.candidates.indexOf(newT ?? "");
+			if (offset !== -1 && log.lastCandidates.time !== 0) {
 				const time = Date.now();
-				const ofts = inputLog.offsetTimes[offset] || [];
+				const ofts = log.offsetTimes[offset] || [];
 				arrayLimtPush(
 					ofts,
-					time - inputLog.lastCandidates.time,
+					time - log.lastCandidates.time,
 					inputLogMaxLen,
 				);
-				inputLog.offsetTimes[offset] = ofts;
+				log.offsetTimes[offset] = ofts;
 			}
-			inputLog.lastCandidates = {
+			log.lastCandidates = {
 				time: 0,
 				candidates: [],
 			};
 		}
+
+		sessionManager.markCommit(entry);
 
 		return jsonResponse(
 			c,
@@ -196,19 +196,55 @@ api.post("/commit", async (c) => {
 	}
 });
 
-api.get("/userdata", (c) => {
-	return c.json(getUserData());
+api.get("/userdata", async (c) => {
+	const entry = await sessionManager.getSession(resolveSessionId(c));
+	return c.json(entry.runner.getUserData());
 });
 
-api.get("/inputlog", (c) => {
-	return c.json(inputLog);
+api.get("/inputlog", async (c) => {
+	const entry = await sessionManager.getSession(resolveSessionId(c));
+	return c.json(entry.inputLog);
 });
 
 api.post("/learntext", async (c) => {
 	const body = await c.req.text();
-	await commit(body, true, true);
+	const entry = await sessionManager.getSession(resolveSessionId(c));
+	await entry.runner.commit(body, true, true);
+	sessionManager.markCommit(entry);
 	return c.json({
 		message: "文本提交成功",
+	});
+});
+
+api.post("/reset", async (c) => {
+	const entry = await sessionManager.getSession(resolveSessionId(c));
+	await sessionManager.resetSession(entry);
+	return c.json({
+		message: "上下文已重置",
+		sessionId: entry.id,
+	});
+});
+
+api.post("/userword", async (c) => {
+	const body = await c.req.json<{ word?: string }>().catch(() => ({
+		word: undefined,
+	}));
+	const word = body.word?.trim() ?? "";
+	if (!word) {
+		throw new HTTPException(400, { message: "请提供有效词条" });
+	}
+	const entry = await sessionManager.getSession(resolveSessionId(c));
+	const added = sessionManager.addUserWord(entry, word);
+	return c.json({
+		added,
+		word,
+		sessionId: entry.id,
+	});
+});
+
+api.get("/sessions", (c) => {
+	return c.json({
+		sessions: sessionManager.listSessions(),
 	});
 });
 
@@ -224,6 +260,10 @@ app.use(
 		origin: "*",
 	}),
 );
+
+app.get("/health", (c) => {
+	return c.json({ ok: true });
+});
 
 app.use("/*", serveStatic({ root: distDir }));
 

@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { decrypt, encrypt, NONCE_SIZE, TAG_SIZE } from "./hiae/index.ts";
@@ -15,6 +15,18 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const KEY_FILE = path.join(__dirname, "../../key.txt");
+
+type CachedHiaeKeys = {
+	mtimeMs: number;
+	size: number;
+	keys: Uint8Array[];
+};
+
+const hiaeKeyCache = new Map<string, CachedHiaeKeys>();
+
+export function invalidateHiaeKeyCache(keyPath: string = KEY_FILE) {
+	hiaeKeyCache.delete(path.resolve(keyPath));
+}
 
 export interface SecurePayload {
   v: typeof HIAE_ENCRYPTION_VERSION;
@@ -49,24 +61,43 @@ export async function deriveHiaeKey(secret: string): Promise<Uint8Array> {
 export async function readSavedHiaeKeys(
   keyPath: string = KEY_FILE,
 ): Promise<Uint8Array[]> {
-  let content: string;
+  const resolved = path.resolve(keyPath);
+  let fileStat;
   try {
-    content = await readFile(keyPath, "utf8");
+    fileStat = await stat(resolved);
   } catch (error) {
     if (
       error instanceof Error &&
       "code" in error &&
       (error as NodeJS.ErrnoException).code === "ENOENT"
     ) {
+      hiaeKeyCache.delete(resolved);
       return [];
     }
     throw error;
   }
-  return content
+
+  const cached = hiaeKeyCache.get(resolved);
+  if (
+    cached &&
+    cached.mtimeMs === fileStat.mtimeMs &&
+    cached.size === fileStat.size
+  ) {
+    return cached.keys;
+  }
+
+  const content = await readFile(resolved, "utf8");
+  const keys = content
     .split("\n")
     .map((line) => line.trim())
     .filter(Boolean)
     .map(hexToBytes);
+  hiaeKeyCache.set(resolved, {
+    mtimeMs: fileStat.mtimeMs,
+    size: fileStat.size,
+    keys,
+  });
+  return keys;
 }
 
 export function encryptJson(
