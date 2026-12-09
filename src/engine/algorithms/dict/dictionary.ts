@@ -93,6 +93,9 @@ type DictFileEntry = {
 
 export class WordDictionary {
 	private readonly byFirst = new Map<string, DictEntry[]>();
+	private readonly byKey = new Map<string, DictEntry>();
+	private readonly byWord = new Map<string, DictEntry[]>();
+	private readonly dynamicEntries = new Set<DictEntry>();
 	private readonly entries: DictEntry[] = [];
 
 	constructor(options: WordDictionaryOptions = {}) {
@@ -157,11 +160,7 @@ export class WordDictionary {
 				pinyins: entry.pinyins,
 				weight: entry.weight,
 			};
-			this.entries.push(normalized);
-			const first = normalized.pinyins[0];
-			const list = this.byFirst.get(first) ?? [];
-			list.push(normalized);
-			this.byFirst.set(first, list);
+			this.insertEntry(normalized);
 		}
 
 		for (const list of this.byFirst.values()) {
@@ -179,6 +178,88 @@ export class WordDictionary {
 
 	get size() {
 		return this.entries.length;
+	}
+
+	private insertEntry(entry: DictEntry) {
+		const key = `${entry.word}\u0000${entry.pinyins.join(" ")}`;
+		this.byKey.set(key, entry);
+		this.entries.push(entry);
+
+		const first = entry.pinyins[0];
+		const list = this.byFirst.get(first) ?? [];
+		list.push(entry);
+		this.byFirst.set(first, list);
+
+		const wordList = this.byWord.get(entry.word) ?? [];
+		wordList.push(entry);
+		this.byWord.set(entry.word, wordList);
+	}
+
+	hasWord(word: string): boolean {
+		return (this.byWord.get(word)?.length ?? 0) > 0;
+	}
+
+	addWord(word: string, pinyins: string[], weight = 5000): boolean {
+		if (!word || pinyins.length === 0) return false;
+		const key = `${word}\u0000${pinyins.join(" ")}`;
+		const existing = this.byKey.get(key);
+		if (existing) {
+			if (weight > existing.weight) {
+				existing.weight = weight;
+				const firstList = this.byFirst.get(existing.pinyins[0]);
+				firstList?.sort(
+					(a, b) =>
+						b.weight - a.weight ||
+						b.pinyins.length - a.pinyins.length ||
+						a.word.localeCompare(b.word),
+				);
+			}
+			return false;
+		}
+		const entry: DictEntry = { word, pinyins, weight };
+		this.dynamicEntries.add(entry);
+		this.insertEntry(entry);
+		const firstList = this.byFirst.get(entry.pinyins[0]);
+		firstList?.sort(
+			(a, b) =>
+				b.weight - a.weight ||
+				b.pinyins.length - a.pinyins.length ||
+				a.word.localeCompare(b.word),
+		);
+		return true;
+	}
+
+	removeDynamicWord(word: string): boolean {
+		const wordList = this.byWord.get(word);
+		if (!wordList || wordList.length === 0) return false;
+
+		let removed = false;
+		for (const entry of [...wordList]) {
+			if (!this.dynamicEntries.has(entry)) continue;
+			this.dynamicEntries.delete(entry);
+			const key = `${entry.word}\u0000${entry.pinyins.join(" ")}`;
+			this.byKey.delete(key);
+
+			const entryIdx = this.entries.indexOf(entry);
+			if (entryIdx !== -1) this.entries.splice(entryIdx, 1);
+
+			const firstList = this.byFirst.get(entry.pinyins[0]);
+			if (firstList) {
+				const firstIdx = firstList.indexOf(entry);
+				if (firstIdx !== -1) firstList.splice(firstIdx, 1);
+				if (firstList.length === 0) {
+					this.byFirst.delete(entry.pinyins[0]);
+				}
+			}
+
+			const wIdx = wordList.indexOf(entry);
+			if (wIdx !== -1) wordList.splice(wIdx, 1);
+			removed = true;
+		}
+		if (wordList.length === 0) {
+			this.byWord.delete(word);
+		}
+		return removed;
 	}
 
 	/**

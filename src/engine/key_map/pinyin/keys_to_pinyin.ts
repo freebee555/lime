@@ -9,10 +9,15 @@ import {
 	type ShuangpinMap,
 	shuangpinMaps,
 } from "./shuangpin.ts";
+import {
+	type TypoCorrectionOptions,
+	tryMatchTypo,
+} from "./typo_correction.ts";
 
 export type PinyinToKeyOptions = {
 	shuangpin?: keyof typeof shuangpinMaps | false | ShuangpinMap;
 	fuzzy?: FuzzyPinyinConfig;
+	typoCorrection?: boolean | TypoCorrectionOptions;
 };
 
 const pinyin_k_l = generate_pinyin().toSorted((a, b) => b.length - a.length);
@@ -89,6 +94,12 @@ export function keys_to_pinyin(keys: string, op?: PinyinToKeyOptions): ZiIndL {
 		for (const i of pinyin_k_l) {
 			kl.push({ i, pinyin: i });
 		}
+		let exactMatch: {
+			i: string;
+			restK: string;
+			l: ZiIndAndKey[];
+			matchMore: boolean;
+		} | null = null;
 		for (const { i, pinyin } of kl) {
 			if (k.startsWith(i)) {
 				const pinyin_variants = generate_fuzzy_pinyin(pinyin, op?.fuzzy);
@@ -104,12 +115,60 @@ export function keys_to_pinyin(keys: string, op?: PinyinToKeyOptions): ZiIndL {
 					key: ni,
 					preeditShow: py,
 				}));
-				k = k.slice(ni.length);
-				if (["a", "e", "o", "m", "n"].includes(i)) {
-					return { restK: k, l: ll, matchMore: true }; //即使我们添加了这个单字母拼音，但是还是让它匹配更长的拼音
-				}
-				return { restK: k, l: ll, matchMore: false };
+				const restK = k.slice(ni.length);
+				exactMatch = {
+					i,
+					restK,
+					l: ll,
+					matchMore: ["a", "e", "o", "m", "n"].includes(i),
+				};
+				break;
 			}
+		}
+
+		if (
+			!op?.shuangpin &&
+			op?.typoCorrection !== false &&
+			(!exactMatch || k.at(exactMatch.i.length) !== split_key)
+		) {
+			const typoOp =
+				typeof op?.typoCorrection === "object"
+					? op.typoCorrection
+					: undefined;
+			const typoMatch = tryMatchTypo(
+				k,
+				exactMatch ? exactMatch.i.length : 0,
+				exactMatch ? exactMatch.restK : k,
+				typoOp,
+			);
+			if (typoMatch) {
+				let ni = typoMatch.consumed;
+				if (k.at(ni.length) === split_key) {
+					ni += split_key;
+				}
+				const seen = new Set<string>();
+				const ll: ZiIndAndKey[] = [];
+				for (const target of typoMatch.pinyins) {
+					for (const py of generate_fuzzy_pinyin(target, op?.fuzzy)) {
+						if (seen.has(py)) continue;
+						seen.add(py);
+						ll.push({
+							ind: py,
+							key: ni,
+							preeditShow: py,
+						});
+					}
+				}
+				return { restK: k.slice(ni.length), l: ll, matchMore: false };
+			}
+		}
+
+		if (exactMatch) {
+			return {
+				restK: exactMatch.restK,
+				l: exactMatch.l,
+				matchMore: exactMatch.matchMore,
+			};
 		}
 		return { restK: k, l: [], matchMore: true };
 	}

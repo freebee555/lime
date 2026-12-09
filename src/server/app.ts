@@ -37,6 +37,10 @@ export const sessionManager = new SessionManager({
 	sessionDataDir: config.sessionDataDir,
 	maxSessions: config.maxSessions,
 	persistSessions: config.persistSessions,
+	sharedVocab: config.sharedVocab,
+});
+config.sharedVocab?.setOnPromote((word) => {
+	sessionManager.broadcastUserWord(word);
 });
 export const inputLog = sessionManager.getDefaultInputLog();
 
@@ -161,6 +165,7 @@ api.post("/commit", async (c) => {
 			log.lastKeyTime = null;
 			log.ziCount += text.length;
 			log.history += text;
+			config.sharedVocab?.recordCommit(text);
 		}
 		{
 			const offset = log.lastCandidates.candidates.indexOf(newT ?? "");
@@ -234,12 +239,56 @@ api.post("/userword", async (c) => {
 		throw new HTTPException(400, { message: "请提供有效词条" });
 	}
 	const entry = await sessionManager.getSession(resolveSessionId(c));
+	if (config.sharedVocab) {
+		const pinned = await config.sharedVocab.pinWord(word);
+		if (pinned) {
+			sessionManager.broadcastUserWord(word);
+			return c.json({
+				added: true,
+				word,
+				sessionId: entry.id,
+				shared: true,
+			});
+		}
+	}
 	const added = sessionManager.addUserWord(entry, word);
 	return c.json({
 		added,
 		word,
 		sessionId: entry.id,
+		shared: false,
 	});
+});
+
+api.get("/vocab", (c) => {
+	const limit = Number(c.req.query("limit")) || 500;
+	return c.json({
+		words: config.sharedVocab?.list(limit) ?? [],
+	});
+});
+
+api.post("/vocab/delete", async (c) => {
+	const body = await c.req.json<{ word?: string }>().catch(() => ({
+		word: undefined,
+	}));
+	const word = body.word?.trim() ?? "";
+	if (!word) {
+		throw new HTTPException(400, { message: "请提供有效词条" });
+	}
+	const deleted = (await config.sharedVocab?.deleteWord(word)) ?? false;
+	return c.json({ deleted, word });
+});
+
+api.delete("/vocab", async (c) => {
+	const body = await c.req.json<{ word?: string }>().catch(() => ({
+		word: undefined,
+	}));
+	const word = body.word?.trim() || c.req.query("word")?.trim() || "";
+	if (!word) {
+		throw new HTTPException(400, { message: "请提供有效词条" });
+	}
+	const deleted = (await config.sharedVocab?.deleteWord(word)) ?? false;
+	return c.json({ deleted, word });
 });
 
 api.get("/sessions", (c) => {

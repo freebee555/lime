@@ -1,5 +1,6 @@
 import type { ZiIndL } from "../engine/key_map/zi_ind.ts";
 import type { IMERunner } from "../engine/main.ts";
+import type { SharedVocabStore } from "../server/shared_vocab.ts";
 
 export type Config = {
 	runner: IMERunner;
@@ -9,4 +10,5 @@ export type Config = {
 	sessionDataDir?: string;
 	maxSessions?: number;
 	persistSessions?: boolean;
+	sharedVocab?: SharedVocabStore;
 };

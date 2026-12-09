@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { IMERunner } from "../engine/main.ts";
 import type { InputLog } from "../shared/api.ts";
+import type { SharedVocabStore } from "./shared_vocab.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_SESSION_DATA_DIR = path.join(__dirname, "../../.data/sessions");
@@ -48,6 +49,7 @@ export type SessionManagerOptions = {
 	sessionDataDir?: string;
 	maxSessions?: number;
 	persistSessions?: boolean;
+	sharedVocab?: SharedVocabStore;
 };
 
 export function sanitizeSessionId(raw?: string | null): string {
@@ -80,12 +82,14 @@ export class SessionManager {
 	private readonly maxSessions: number;
 	private readonly persistSessions: boolean;
 	private readonly preloadWords: string[];
+	private readonly sharedVocab?: SharedVocabStore;
 
 	constructor(options: SessionManagerOptions) {
 		this.createSessionFn = options.createSession;
 		this.sessionDataDir = options.sessionDataDir ?? DEFAULT_SESSION_DATA_DIR;
 		this.maxSessions = Math.max(1, options.maxSessions ?? 8);
 		this.persistSessions = options.persistSessions ?? true;
+		this.sharedVocab = options.sharedVocab;
 		this.preloadWords = this.loadPreloadWords(options.userWordsPath);
 
 		const defaultEntry = this.makeEntry("default", options.defaultRunner);
@@ -138,8 +142,21 @@ export class SessionManager {
 		for (const word of this.preloadWords) {
 			entry.runner.addUserWord(word);
 		}
+		if (this.sharedVocab) {
+			for (const word of this.sharedVocab.getPromotedWords()) {
+				entry.runner.addUserWord(word);
+			}
+		}
 		for (const word of entry.words) {
 			entry.runner.addUserWord(word);
+		}
+	}
+
+	broadcastUserWord(word: string) {
+		const trimmed = word.trim();
+		if (!trimmed) return;
+		for (const entry of this.sessions.values()) {
+			entry.runner.addUserWord(trimmed);
 		}
 	}
 

@@ -104,4 +104,27 @@ export class lime {
 			}>;
 		};
 	}
+	async listVocab(limit = 100) {
+		const data = await fetch(`${this.getServerUrl()}/vocab?limit=${limit}`, {
+			method: "GET",
+			headers: this.getHeader(),
+		});
+		return (await data.json()) as {
+			words: Array<{
+				word: string;
+				pinyins: string[];
+				count: number;
+				pinned: boolean;
+				lastUsedAt: number;
+			}>;
+		};
+	}
+	async deleteVocabWord(word: string) {
+		const data = await fetch(`${this.getServerUrl()}/vocab/delete`, {
+			method: "POST",
+			headers: this.getHeader(),
+			body: JSON.stringify({ word }),
+		});
+		return (await data.json()) as { deleted: boolean; word: string };
+	}
 }

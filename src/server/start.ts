@@ -1,6 +1,7 @@
 import { serve } from "@hono/node-server";
 import { parseArgs } from "node:util";
 import app, { sessionManager } from "./app.ts";
+import config from "./config.ts";
 
 const { values, positionals } = parseArgs({
 	args: process.argv.slice(2),
@@ -26,7 +27,10 @@ async function shutdown(signal: string) {
 	shuttingDown = true;
 	console.log(`收到 ${signal}，正在保存会话状态...`);
 	try {
-		await sessionManager.saveAll();
+		await Promise.all([
+			sessionManager.saveAll(),
+			config.sharedVocab?.saveNow(),
+		]);
 	} finally {
 		server.close(() => {
 			process.exit(0);

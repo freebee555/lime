@@ -63,5 +63,5 @@ recognizer:
         punct: "^/([0-9]0?)$"
 
 menu:
-    page_size: 5
+    page_size: 9
     horizontal: true

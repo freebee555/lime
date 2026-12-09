@@ -59,6 +59,8 @@ export type DictLlmOptions = {
 	allowWildcard?: boolean;
 	useSentence?: boolean;
 	useSingleWords?: boolean;
+	/** 跨设备共享高频词加分回调，输入候选词返回附加分。 */
+	wordBoost?: (word: string) => number;
 };
 
 type Draft = {
@@ -92,7 +94,7 @@ type EvaluatedCandidate = {
 };
 
 const defaultOptions: Required<
-	Omit<DictLlmOptions, "dictionary" | "id" | "label">
+	Omit<DictLlmOptions, "dictionary" | "id" | "label" | "wordBoost">
 > = {
 	maxWords: 4,
 	maxMatchesPerPosition: 20,
@@ -138,8 +140,9 @@ export class DictLlm implements CandidateAlgorithm {
 	readonly label: string;
 
 	private readonly dictionary: WordDictionary;
+	private readonly wordBoost?: (word: string) => number;
 	private readonly options: Required<
-		Omit<DictLlmOptions, "dictionary" | "id" | "label">
+		Omit<DictLlmOptions, "dictionary" | "id" | "label" | "wordBoost">
 	>;
 	private readonly tokenCache = new Map<string, Token[]>();
 	private readonly scoreCache = new Map<string, number>();
@@ -149,11 +152,22 @@ export class DictLlm implements CandidateAlgorithm {
 	private static readonly MAX_SCORE_CACHE = 4096;
 
 	constructor(options: DictLlmOptions = {}) {
-		const { dictionary, id, label, ...rest } = options;
+		const { dictionary, id, label, wordBoost, ...rest } = options;
 		this.id = id ?? "dict-llm-v1";
 		this.label = label ?? "词库 + LLM 评估";
 		this.dictionary = dictionary ?? getDefaultDictionary();
+		this.wordBoost = wordBoost;
 		this.options = { ...defaultOptions, ...rest };
+	}
+
+	private computeUserBoost(draft: Draft): number {
+		if (!this.wordBoost) return 0;
+		const whole = this.wordBoost(draft.word);
+		if (draft.words.length <= 1) return whole;
+		const perWordAvg =
+			draft.words.reduce((sum, word) => sum + this.wordBoost!(word.word), 0) /
+			draft.words.length;
+		return Math.max(whole, perWordAvg * 0.7);
 	}
 
 	onCommit() {
@@ -801,7 +815,8 @@ export class DictLlm implements CandidateAlgorithm {
 							score:
 								logprob / Math.max(1, item.draft.end) +
 								this.options.coverageBonus * coverage +
-								dictPrior -
+								dictPrior +
+								this.computeUserBoost(item.draft) -
 								this.options.selectionPenalty *
 									item.draft.remainkeys.length,
 						},
@@ -879,7 +894,8 @@ export class DictLlm implements CandidateAlgorithm {
 		return (
 			draft.draftScore +
 			coverage * this.options.coverageBonus +
-			dictPrior -
+			dictPrior +
+			this.computeUserBoost(draft) -
 			this.options.selectionPenalty * draft.remainkeys.length +
 			0.05 * Math.log(firstProbability + 1e-12)
 		);
